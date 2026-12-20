@@ -708,13 +708,22 @@ function recordAndTranscribeOnce() {
         console.log("[STT] Transcribed:", trimmed);
 
         const finalMessage = `[${STT_USERNAME}] ${trimmed}`;
+        const observationPayload = {
+          sensor: 'stt',
+          username: STT_USERNAME,
+          provider: STT_PROVIDER,
+          transcript: trimmed,
+          ts: Date.now(),
+        };
 
         if (!STT_AGENT_NAME.trim()) {
           const agentNames = getAllInGameAgentNames();
           for (const agentName of agentNames) {
+            getIO().emit('sensor-observation', { ...observationPayload, agentName });
             getIO().emit('send-message', agentName, finalMessage);
           }
         } else {
+          getIO().emit('sensor-observation', { ...observationPayload, agentName: STT_AGENT_NAME });
           getIO().emit('send-message', STT_AGENT_NAME, finalMessage);
         }
 

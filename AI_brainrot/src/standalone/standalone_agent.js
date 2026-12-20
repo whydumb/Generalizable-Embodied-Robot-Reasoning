@@ -4,18 +4,6 @@ import settings from '../../settings.js';
 import { Prompter } from '../models/prompter.js';
 import { History } from '../agent/history.js';
 import { say } from '../agent/speak.js';
-import {
-    applyVisionObservation,
-    capturePendingConfirmation,
-    createExecutiveState,
-    ensureTaskContext,
-    inferExecutivePluginCommand,
-    likelyRequestsPhysicalAction,
-    responseNeedsConfirmation,
-    resolveTaskAfterCommand,
-    rewriteMessageForExecutive,
-    shouldSuppressAmbient,
-} from '../executive/minimal_executive.js';
 import { VisionInterpreter } from '../agent/vision/vision_interpreter.js';
 import { PluginManager } from '../agent/plugin.js';
 import {
@@ -24,7 +12,6 @@ import {
     executeCommand,
     truncCommandMessage,
 } from '../agent/commands/index.js';
-import { stripUserFacingMarkdown } from '../utils/text.js';
 
 const DEFAULT_STANDALONE_COMMAND_DOCS = [
     '*COMMAND DOCS',
@@ -82,6 +69,82 @@ function getCommandNameVariants(commandName) {
     const normalized = normalizeCommandName(commandName);
     if (!normalized) return [];
     return [normalized, normalized.slice(1)];
+}
+
+function responseNeedsConfirmation(message) {
+    const text = String(message || '').toLowerCase();
+    if (!text) return false;
+
+    const keywords = [
+        '?',
+        'confirm',
+        'clarify',
+        'is that right',
+        'does that look right',
+        'should i',
+        'want me to',
+        '맞나요',
+        '맞으면',
+        '확인',
+        '괜찮을까요',
+        '해도 될까요',
+        '이쪽인가요',
+    ];
+    return keywords.some((keyword) => text.includes(keyword));
+}
+
+function likelyRequestsPhysicalAction(message) {
+    const text = String(message || '').toLowerCase();
+    if (!text) return false;
+
+    return [
+        'go', 'move', 'walk', 'turn', 'rotate', 'face', 'point', 'gesture', 'wave', 'clap',
+        '가', '가줘', '움직', '걸어', '돌아', '회전', '향해', '가리켜', '손', '박수', '인사',
+    ].some((keyword) => text.includes(keyword));
+}
+
+function inferStandalonePluginCommand(userMessage) {
+    if (!userMessage) return null;
+
+    const text = String(userMessage).toLowerCase();
+
+    if ([ 'stop', 'halt', 'freeze', '멈춰', '정지', '그만' ].some((keyword) => text.includes(keyword))) {
+        return '!robotStopWalk()';
+    }
+
+    if ([ 'wave', '손 흔', '인사' ].some((keyword) => text.includes(keyword))) {
+        return '!robotWave()';
+    }
+
+    if ([ 'clap', '박수' ].some((keyword) => text.includes(keyword))) {
+        return '!robotApplaud()';
+    }
+
+    if ([ 'turn left', 'rotate left', '좌회전', '왼쪽으로 돌아', '왼쪽 돌아' ].some((keyword) => text.includes(keyword))) {
+        return '!robotTurnLeft(1.0, 0.25)';
+    }
+
+    if ([ 'turn right', 'rotate right', '우회전', '오른쪽으로 돌아', '오른쪽 돌아' ].some((keyword) => text.includes(keyword))) {
+        return '!robotTurnRight(1.0, 0.25)';
+    }
+
+    if ([ 'left', '왼쪽으로', '왼쪽 가' ].some((keyword) => text.includes(keyword))) {
+        return '!robotStrafeLeft(1.5, 0.30)';
+    }
+
+    if ([ 'right', '오른쪽으로', '오른쪽 가' ].some((keyword) => text.includes(keyword))) {
+        return '!robotStrafeRight(1.5, 0.30)';
+    }
+
+    if ([ 'back', 'backward', '뒤로', '후진' ].some((keyword) => text.includes(keyword))) {
+        return '!robotWalkBackward(1.5, 0.30)';
+    }
+
+    if ([ 'forward', 'ahead', '앞으로', '앞으로 가', '전진', '거기 앞', '앞까지' ].some((keyword) => text.includes(keyword))) {
+        return '!robotWalkForward(2.0, 0.35)';
+    }
+
+    return null;
 }
 
 function buildStandaloneCommandDocs(actions) {
@@ -186,7 +249,6 @@ export class StandaloneAgent {
         this.pluginCommandNames = new Set();
         this.pluginActions = [];
         this.standaloneCommandDocs = null;
-        this.executive = createExecutiveState();
     }
 
     getStandaloneCommandDocs() {
@@ -299,19 +361,6 @@ export class StandaloneAgent {
         return `[standalone-command:${source}] Failed ${execution.commandName}: ${reason}`;
     }
 
-    _syncExecutiveAmbientState() {
-        const shouldSuppress = shouldSuppressAmbient(this.executive);
-        if (shouldSuppress === this.executive.ambientSuppressed) return;
-
-        this.executive.ambientSuppressed = shouldSuppress;
-        if (this.socket && this.connected) {
-            this.socket.emit('robot-executive-ambient', {
-                suppress: shouldSuppress,
-                reason: shouldSuppress ? 'awaiting_user' : null,
-            });
-        }
-    }
-
     async _planStandaloneCommand(userMessage, assistantDraft) {
         if (!likelyRequestsPhysicalAction(userMessage)) {
             return null;
@@ -412,8 +461,6 @@ export class StandaloneAgent {
         let messageForModel = message;
         let imagePathForMessage = null;
 
-        ensureTaskContext(this.executive, message);
-
         const visionMode = String(settings.vision_mode || 'off').toLowerCase();
         if (this.vision_interpreter?.camera && settings.allow_vision) {
             if (visionMode === 'always') {
@@ -435,7 +482,6 @@ export class StandaloneAgent {
                             screenshotFilename,
                             `Analyze the current robot camera frame for this request: ${message}`
                         );
-                        applyVisionObservation(this.executive, analysis);
                         messageForModel = `${message}\n\nCamera analysis:\n${analysis}`;
                     }
                 } catch (error) {
@@ -445,14 +491,6 @@ export class StandaloneAgent {
         }
 
         this.last_sender = source;
-        const executiveRewrite = rewriteMessageForExecutive(this.executive, messageForModel);
-        if (executiveRewrite.directResponse) {
-            await this.history.add(this.name, executiveRewrite.directResponse, null);
-            await this.routeResponse(executiveRewrite.directResponse);
-            await this._syncExecutiveAmbientState();
-            return;
-        }
-        messageForModel = executiveRewrite.messageForModel || messageForModel;
         await this.history.add(source, messageForModel, imagePathForMessage);
 
         const directPluginExecution = await this._executePluginCommandFromText(message);
@@ -461,8 +499,6 @@ export class StandaloneAgent {
             if (systemText) {
                 await this.history.add('system', systemText, null);
             }
-            resolveTaskAfterCommand(this.executive, directPluginExecution);
-            await this._syncExecutiveAmbientState();
 
             const directText = sanitizeResponse(message);
             if (directText) {
@@ -474,8 +510,6 @@ export class StandaloneAgent {
 
         const historyForPrompt = this.history.getHistory();
         const response = await this.prompter.promptConvo(historyForPrompt);
-        capturePendingConfirmation(this.executive, response);
-        await this._syncExecutiveAmbientState();
 
         const needsConfirmation = responseNeedsConfirmation(response);
         let commandExecution = { executed: false };
@@ -492,7 +526,7 @@ export class StandaloneAgent {
         }
 
         if (!commandExecution.executed && !needsConfirmation) {
-            const inferredCommand = inferExecutivePluginCommand(message);
+            const inferredCommand = inferStandalonePluginCommand(message);
             if (inferredCommand) {
                 commandExecution = await this._executePluginCommandFromText(inferredCommand);
             }
@@ -502,9 +536,6 @@ export class StandaloneAgent {
         if (systemText) {
             await this.history.add('system', systemText, null);
         }
-
-        resolveTaskAfterCommand(this.executive, commandExecution);
-        await this._syncExecutiveAmbientState();
 
         const cleanResponse = sanitizeResponse(response);
         let finalResponse = cleanResponse;
@@ -519,11 +550,6 @@ export class StandaloneAgent {
             } else {
                 return;
             }
-        } else if (commandExecution.executed && !commandExecution.success) {
-            const suffix = commandExecution.error
-                ? ` 근데 ${commandExecution.commandName} 실행은 실패했어: ${commandExecution.error}`
-                : ` 근데 ${commandExecution.commandName} 실행은 실패했어.`;
-            finalResponse = `${finalResponse} ${suffix}`.trim();
         }
 
         await this.history.add(this.name, finalResponse, null);
@@ -531,8 +557,6 @@ export class StandaloneAgent {
     }
 
     routeResponse(message) {
-        if (!message) return;
-        message = stripUserFacingMarkdown(message);
         if (!message) return;
 
         if (this.socket && this.connected) {
