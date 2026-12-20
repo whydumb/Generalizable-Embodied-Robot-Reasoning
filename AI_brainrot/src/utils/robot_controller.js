@@ -9,7 +9,7 @@
 import { getRobotService, RobotService, initRobotService } from '../server/mind_server.js';
 
 // Legacy environment variable support
-const DEFAULT_BASE = process.env.ROBOT_BASE_URL || 'http://175.199.234.42:8080';
+const DEFAULT_BASE = process.env.ROBOT_BASE_URL || 'http://121.174.4.243:8080';
 
 /**
  * RobotController class - Now just a thin wrapper around centralized RobotService

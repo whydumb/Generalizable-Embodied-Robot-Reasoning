@@ -40,6 +40,8 @@ export class Pollinations {
                     }
                 ];
             } else {
+                // No user message to attach image to, log warning or prepend a new one?
+                // For now, log a warning. Prompter should ensure user message exists if imagePath is set.
                 console.warn('[pollinations] imageData provided, but no user message found to attach it to. Image not sent.');
             }
         }
@@ -47,7 +49,7 @@ export class Pollinations {
         const payload = {
             model: this.model_name || "openai-large",
             messages: strictFormat(messages),
-            seed: Math.floor(Math.random() * (99999)),
+            seed: Math.floor( Math.random() * (99999) ),
             referrer: "mindcraft-ce",
             ...(this.params || {})
         };
@@ -138,6 +140,7 @@ export async function sendAudioRequest(text, model, voice, url) {
             {
                 role: "developer",
                 content: "You are an AI that echoes. Your sole function is to repeat back everything the user says to you exactly as it is written. This includes punctuation, grammar, language, and text formatting. Do not add, remove, or alter anything in the user's input in any way. Respond only with an exact duplicate of the user’s query. If there is no audio to transcribe, respond with a tab ` `"
+                // this is required because pollinations attempts to send an AI response to the text instead of just saying the text.
             },
             {
                 role: "user",
@@ -161,10 +164,10 @@ export async function sendAudioRequest(text, model, voice, url) {
             method: "POST",
             headers: headers,
             body: JSON.stringify(payload)
-        });
+        })
 
         if (!response.ok) {
-            console.error("Failed to get text transcription. Status", response.status, (await response.text()));
+            console.error("Failed to get text transcription. Status", response.status, (await response.text()))
             return null;
         }
 
@@ -179,24 +182,30 @@ export async function sendAudioRequest(text, model, voice, url) {
 
 export async function sendSTTRequest(audioFilePath, url) {
     try {
+        // Read the audio file and convert to base64
         const audioBuffer = fs.readFileSync(audioFilePath);
         const base64Audio = audioBuffer.toString('base64');
+        
+        // Determine audio format from file extension
+        const audioFormat = audioFilePath.split('.').pop().toLowerCase();
+        const supportedFormats = ['mp3', 'wav'];
+        
+        if (!supportedFormats.includes(audioFormat)) {
+            console.warn(`[Pollinations STT] Warning: Audio format '${audioFormat}' may not be supported. Supported formats: ${supportedFormats.join(', ')}`);
+        }
 
         const payload = {
             model: "openai-audio",
             messages: [
                 {
-                    role: "system",
-                    content: "You are a speech-to-text transcription system. Your only job is to transcribe the audio input into text. Do not respond conversationally. Only output the exact words spoken in the audio."
-                },
-                {
                     role: "user",
                     content: [
+                        { type: "text", text: "Transcribe this audio:" },
                         {
                             type: "input_audio",
                             input_audio: {
                                 data: base64Audio,
-                                format: "wav"
+                                format: audioFormat
                             }
                         }
                     ]
@@ -206,7 +215,7 @@ export async function sendSTTRequest(audioFilePath, url) {
 
         const headers = {
             "Content-Type": "application/json"
-        };
+        }
 
         if (hasKey("POLLINATIONS_API_KEY")) {
             headers["Authorization"] = `Bearer ${getKey("POLLINATIONS_API_KEY")}`;
@@ -220,49 +229,16 @@ export async function sendSTTRequest(audioFilePath, url) {
         });
 
         if (!response.ok) {
-            const errorText = await response.text();
-            console.error(`[Pollinations STT] Failed. Status ${response.status}:`, errorText);
+            console.error(`Failed to receive STT response. Status`, response.status, (await response.text()));
             return null;
         }
 
         const result = await response.json();
-
-        let transcription =
-            result.choices?.[0]?.message?.content ||
-            result.choices?.[0]?.text ||
-            result.text ||
-            result.transcription;
-
-        if (!transcription) {
-            console.warn("[Pollinations STT] No transcription in response:", JSON.stringify(result).substring(0, 200));
-            return null;
-        }
-
-        const errorPatterns = [
-            "I'm here to provide text-based assistance",
-            "I'm unable to assist",
-            "I cannot transcribe",
-            "unable to transcribe",
-            "provide text-based",
-            "text or written content",
-            "How can I help you"
-        ];
-
-        const transcriptionLower = transcription.toLowerCase();
-        if (errorPatterns.some(pattern => transcriptionLower.includes(pattern.toLowerCase()))) {
-            console.warn("[Pollinations STT] Received error message:", transcription);
-            return null;
-        }
-
-        if (transcription.length < 2 || !/[a-zA-Z]/.test(transcription)) {
-            console.warn("[Pollinations STT] Transcription too short or invalid:", transcription);
-            return null;
-        }
-
-        return transcription.trim();
+        const transcription = result.choices[0].message.content;
+        return transcription;
 
     } catch (err) {
-        console.error(`[Pollinations STT] Exception:`, err?.message || err);
+        console.error(`Failed to transcribe audio with Pollinations.`, err?.message || err);
         return null;
     }
 }
